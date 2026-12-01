@@ -1,0 +1,172 @@
+# Local Forgejo test forge with Actions CI — FOR TESTING ONLY.
+# Docker-in-Docker runs privileged with TLS off on the compose network.
+# Do not run this on a shared or internet-facing host.
+#
+# Setup:
+#   cp .env.example .env
+#   # edit .env; generate the runner secret with: openssl rand -hex 20
+#
+# Start:
+#   docker compose up -d
+#
+# URLs:
+#   Web UI / API:  http://localhost:3000/        (API under /api/v1/)
+#   HTTP clone:    http://localhost:3000/<owner>/<repo>.git
+#   SSH clone:     ssh://git@localhost:2222/<owner>/<repo>.git
+#
+# Workflows: put them in .forgejo/workflows/*.yml and use `runs-on: docker`.
+#
+# Back up / restore (see `make help`):
+#   make backup                         make restore B=forge-<timestamp>
+#
+# Reset (deletes all forge data, users, repos and runner state):
+#   make reset             # backs up first, asks for confirmation
+#   docker compose down -v # no backup, no prompt
+
+name: forge
+
+services:
+  db:
+    image: postgres:17.12
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: forgejo
+      POSTGRES_DB: forgejo
+      POSTGRES_PASSWORD: ${FORGEJO_DB_PASSWORD:?set FORGEJO_DB_PASSWORD in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forgejo -d forgejo"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:17.0.2
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      FORGEJO__database__DB_TYPE: postgres
+      FORGEJO__database__HOST: db:5432
+      FORGEJO__database__NAME: forgejo
+      FORGEJO__database__USER: forgejo
+      FORGEJO__database__PASSWD: ${FORGEJO_DB_PASSWORD:?set FORGEJO_DB_PASSWORD in .env}
+      FORGEJO__server__ROOT_URL: http://localhost:3000/
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__SSH_DOMAIN: localhost
+      FORGEJO__server__SSH_PORT: "2222"
+      FORGEJO__security__INSTALL_LOCK: "true"
+      FORGEJO__actions__ENABLED: "true"
+    volumes:
+      - forgejo-data:/data
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:2222:22"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  # One-shot: create the admin user (if missing) and register the runner.
+  # Safe to re-run on every `up`.
+  setup:
+    image: codeberg.org/forgejo/forgejo:17.0.2
+    restart: "no"
+    depends_on:
+      forgejo:
+        condition: service_healthy
+    user: "1000:1000"
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      ADMIN_USER: ${FORGEJO_ADMIN_USER:?set FORGEJO_ADMIN_USER in .env}
+      ADMIN_PASSWORD: ${FORGEJO_ADMIN_PASSWORD:?set FORGEJO_ADMIN_PASSWORD in .env}
+      ADMIN_EMAIL: ${FORGEJO_ADMIN_EMAIL:-admin@example.com}
+      RUNNER_SECRET: ${FORGEJO_RUNNER_SECRET:?set FORGEJO_RUNNER_SECRET in .env (openssl rand -hex 20)}
+    volumes:
+      - forgejo-data:/data
+    command:
+      - |
+        CONF=/data/gitea/conf/app.ini
+        if forgejo admin user list --admin -c "$$CONF" | awk 'NR>1 {print $$2}' | grep -qx "$$ADMIN_USER"; then
+          echo "admin user '$$ADMIN_USER' already exists"
+        else
+          forgejo admin user create -c "$$CONF" --admin \
+            --username "$$ADMIN_USER" --password "$$ADMIN_PASSWORD" \
+            --email "$$ADMIN_EMAIL" --must-change-password=false
+          echo "admin user '$$ADMIN_USER' created"
+        fi
+        # --keep-labels: without it, re-registering wipes the labels the
+        # running runner declared, and `runs-on: docker` jobs wait forever.
+        forgejo forgejo-cli actions register -c "$$CONF" \
+          --name runner --secret "$$RUNNER_SECRET" --keep-labels
+        echo
+        echo "runner registered"
+
+  # Docker daemon for job containers. No published ports: reachable only
+  # from inside the compose network.
+  dind:
+    image: docker:29.10.1-dind
+    restart: unless-stopped
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: ""
+    volumes:
+      - dind-data:/var/lib/docker
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  runner:
+    image: data.forgejo.org/forgejo/runner:13.3.0
+    restart: unless-stopped
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+      dind:
+        condition: service_healthy
+    environment:
+      DOCKER_HOST: tcp://dind:2375
+      RUNNER_SECRET: ${FORGEJO_RUNNER_SECRET:?set FORGEJO_RUNNER_SECRET in .env (openssl rand -hex 20)}
+    volumes:
+      - runner-data:/data
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # Offline registration: the UUID is the first 16 chars of the secret,
+        # hex-encoded, formatted 8-4-4-4-12.
+        HEX=$$(printf %s "$$RUNNER_SECRET" | cut -c1-16 | tr -d '\n' | od -An -tx1 | tr -d ' \n')
+        UUID=$$(printf %s "$$HEX" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$$/\1-\2-\3-\4-\5/')
+        cat > /data/config.yml <<EOF
+        log:
+          level: info
+        runner:
+          capacity: 1
+          timeout: 1h
+        container:
+          network: host
+          docker_host: "-"
+        server:
+          connections:
+            forgejo:
+              url: http://forgejo:3000/
+              uuid: $$UUID
+              token: $$RUNNER_SECRET
+              labels:
+                - docker:docker://node:22.23.5-bookworm
+        EOF
+        echo "runner uuid: $$UUID"
+        exec forgejo-runner daemon -c /data/config.yml
+
+volumes:
+  db-data:
+  forgejo-data:
+  dind-data:
+  runner-data:
